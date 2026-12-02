@@ -1,7 +1,13 @@
 import { normalizeNewlines } from './fs-lock.js';
 import { sanitizeSingleLine } from './text-utils.js';
 
-export type HistoryCategory = 'plan_archived' | 'verification' | 'change' | 'decision' | 'handoff';
+export type HistoryCategory =
+  | 'plan_completed'
+  | 'plan_archived'
+  | 'verification'
+  | 'change'
+  | 'decision'
+  | 'handoff';
 
 export interface HistoryEntry {
   timestamp: string;

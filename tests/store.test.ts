@@ -38,63 +38,145 @@ describe('BridgeStore', () => {
     expect(planRaw).toContain('_No active plan._');
   });
 
-  it('archives previous plan and todos into history.md when creating a new plan', async () => {
+  it('requires rootCause for bugfix plans, seeds todo.md, and archives previous plan on rollover', async () => {
     await store.initBridge(tempDir);
 
-    await store.setPlan(tempDir, {
-      title: 'Phase 1 Auth',
-      summary: 'Implement JWT auth',
-      steps: ['Add signer', 'Add middleware'],
+    await expect(
+      store.setPlan(tempDir, {
+        title: 'Broken Login',
+        kind: 'bugfix',
+        steps: ['Fix bug'],
+        agent: 'antigravity',
+      }),
+    ).rejects.toThrow('root_cause is required');
+
+    const p1 = await store.setPlan(tempDir, {
+      title: 'Fix JWT Expiry',
+      kind: 'bugfix',
+      summary: 'Reject expired tokens',
+      rootCause: 'Missing exp check in src/auth/jwt.ts',
+      proposal: 'Add `exp` validation in `verifyToken()`.',
+      pitfalls: ['Do not bypass signature validation'],
+      tips: ['Check existing tests in tests/jwt.test.ts'],
+      steps: ['Update verifyToken', 'Add expired token test'],
       agent: 'antigravity',
     });
-    await store.updatePlanStep(tempDir, { stepId: 'P1', done: true, agent: 'zed' });
-    await store.addTodo(tempDir, { items: ['Write unit tests', 'Update docs'], agent: 'antigravity' });
+
+    expect(p1.todosCreated.map((t) => t.id)).toEqual(['T1', 'T2']);
+    const planRaw = await fs.readFile(path.join(tempDir, '.agent', 'plan.md'), 'utf8');
+    expect(planRaw).not.toContain('## Steps');
+    expect(planRaw).toContain('## Root Cause');
+    expect(planRaw).toContain('## Pitfalls (Do Not)');
+
     await store.updateTodo(tempDir, { id: 'T1', done: true, agent: 'zed' });
 
     const rollover = await store.setPlan(tempDir, {
       title: 'Phase 2 Billing',
+      kind: 'feature',
       steps: ['Create Stripe webhook'],
       agent: 'antigravity',
     });
 
     expect(rollover.archivedPrevious).toBe(true);
-    expect(rollover.archivedSummary).toBe('Phase 1 Auth');
+    expect(rollover.archivedSummary).toBe('Fix JWT Expiry');
+    expect(rollover.todosCreated.map((t) => t.id)).toEqual(['T1']);
 
     const history = await store.getHistory(tempDir);
     expect(history.total).toBe(1);
     expect(history.entries[0].category).toBe('plan_archived');
-    expect(history.entries[0].title).toBe('Phase 1 Auth');
-    expect(history.entries[0].body).toContain('1/2 steps done');
-    expect(history.entries[0].body).toContain('Archived Todos**: 1/2 done');
+    expect(history.entries[0].title).toBe('Fix JWT Expiry');
+    expect(history.entries[0].body).toContain('1/2 done');
 
-    const ctx = await store.getContext(tempDir);
+    const ctx = await store.getContext(tempDir, { agentRole: 'planner' });
+    expect(ctx.summaryText).toContain('Role: PLANNER');
     expect(ctx.summaryText).toContain('Active Plan: Phase 2 Billing');
-    expect(ctx.summaryText).toContain('Todos (0 open / 0 total)');
+    expect(ctx.summaryText).toContain('Todos (1 open / 1 total)');
   });
 
-  it('carries over open todos when carryOverOpenTodos is true', async () => {
+  it('completePlan blocks on open todos unless force=true, then archives and resets plan.md + todo.md', async () => {
     await store.setPlan(tempDir, {
-      title: 'Plan A',
-      steps: ['Step 1'],
+      title: 'Refactor Cache',
+      kind: 'refactor',
+      proposal: 'Use LRU map in cache.ts',
+      pitfalls: ['Do not mutate shared map keys'],
+      tips: ['Run npm test after editing'],
+      steps: ['Update cache.ts', 'Add unit tests'],
       agent: 'antigravity',
     });
-    await store.addTodo(tempDir, { items: ['Done task', 'Open task'], agent: 'antigravity' });
+
+    await store.updateTodo(tempDir, { id: 'T1', done: true, agent: 'zed' });
+    await store.updatePlanStatus(tempDir, { status: 'ready_for_verification', agent: 'zed' });
+
+    await expect(
+      store.completePlan(tempDir, {
+        verificationSummary: 'Verified cache tests',
+        agent: 'antigravity',
+      }),
+    ).rejects.toThrow('1 todo(s) are still open');
+
+    await store.updateTodo(tempDir, { id: 'T2', done: true, agent: 'zed' });
+
+    const completed = await store.completePlan(tempDir, {
+      verificationSummary: 'All 12 cache tests pass.',
+      agent: 'antigravity',
+    });
+
+    expect(completed).toEqual({
+      archivedTitle: 'Refactor Cache',
+      doneTodos: 2,
+      totalTodos: 2,
+    });
+
+    const planRaw = await fs.readFile(path.join(tempDir, '.agent', 'plan.md'), 'utf8');
+    const todoRaw = await fs.readFile(path.join(tempDir, '.agent', 'todo.md'), 'utf8');
+    expect(planRaw).toContain('_No active plan._');
+    expect(todoRaw).toContain('_No todo items._');
+
+    const history = await store.getHistory(tempDir);
+    expect(history.entries[0].category).toBe('plan_completed');
+    expect(history.entries[0].body).toContain('All 12 cache tests pass.');
+  });
+
+  it('carries over open todos alongside new steps when carryOverOpenTodos is true', async () => {
+    await store.setPlan(tempDir, {
+      title: 'Plan A',
+      kind: 'feature',
+      steps: ['Done task', 'Open task'],
+      agent: 'antigravity',
+    });
     await store.updateTodo(tempDir, { id: 'T1', done: true, agent: 'zed' });
 
     await store.setPlan(tempDir, {
       title: 'Plan B',
-      steps: ['Step 1'],
+      kind: 'feature',
+      steps: ['New task'],
       carryOverOpenTodos: true,
       agent: 'antigravity',
     });
 
-    const ctx = await store.getContext(tempDir);
-    expect(ctx.summaryText).toContain('Todos (1 open / 1 total)');
-    expect(ctx.summaryText).toContain('Open task');
-
     const todoRaw = await fs.readFile(path.join(tempDir, '.agent', 'todo.md'), 'utf8');
     expect(todoRaw).toContain('Open task');
+    expect(todoRaw).toContain('New task');
     expect(todoRaw).not.toContain('Done task');
+  });
+
+  it('displays proposal, pitfalls, tips, and implementer role directive in getContext', async () => {
+    await store.setPlan(tempDir, {
+      title: 'Feature X',
+      kind: 'feature',
+      proposal: 'Update `src/foo.ts` to export `bar()`.',
+      pitfalls: ['Do not break default export'],
+      tips: ['Check tsconfig strict mode'],
+      steps: ['Update foo.ts'],
+      agent: 'antigravity',
+    });
+
+    const ctx = await store.getContext(tempDir, { agentRole: 'implementer' });
+    expect(ctx.summaryText).toContain('Role: IMPLEMENTER');
+    expect(ctx.summaryText).toContain('### Proposal');
+    expect(ctx.summaryText).toContain('### Pitfalls (Do Not)');
+    expect(ctx.summaryText).toContain('### Tips');
+    expect(ctx.summaryText).toContain('Update `src/foo.ts` to export `bar()`.');
   });
 
   it('manages pinned and ephemeral notes lifecycle and omits archived from getContext', async () => {
@@ -165,5 +247,50 @@ describe('BridgeStore', () => {
     for (let i = 1; i <= 10; i++) {
       expect(ctx.summaryText).toContain(`Concurrent task ${i}`);
     }
+  });
+
+  it('checkBridge auto-creates missing files, warns on legacy .agents/plans, and respects readonly', async () => {
+    await fs.mkdir(path.join(tempDir, '.agents', 'plans'), { recursive: true });
+
+    const readonlyRes = await store.checkBridge(tempDir, {
+      autoCreate: false,
+      autoArchiveCompleted: false,
+    });
+    expect(readonlyRes.exists).toBe(false);
+    expect(readonlyRes.missing).toEqual(['plan.md', 'todo.md', 'history.md', 'notes.md']);
+    expect(readonlyRes.legacyAgentsPlansExists).toBe(true);
+
+    const autoRes = await store.checkBridge(tempDir, { addToGitignore: true });
+    expect(autoRes.exists).toBe(true);
+    expect(autoRes.created).toEqual(['plan.md', 'todo.md', 'history.md', 'notes.md']);
+    expect(autoRes.gitignoreUpdated).toBe(true);
+    expect(autoRes.reportText).toContain('Legacy .agents/plans/ directory detected');
+  });
+
+  it('checkBridge auto-archives a plan marked status="completed" and cleans plan.md + todo.md', async () => {
+    await store.setPlan(tempDir, {
+      title: 'Auto Archive Target',
+      kind: 'feature',
+      summary: 'Ready to archive',
+      steps: ['Done step'],
+      agent: 'antigravity',
+    });
+    await store.updateTodo(tempDir, { id: 'T1', done: true, agent: 'zed' });
+    await store.updatePlanStatus(tempDir, { status: 'completed', agent: 'zed' });
+
+    const res = await store.checkBridge(tempDir, { agent: 'cli-check' });
+    expect(res.archivedCompletedPlan).toEqual({
+      title: 'Auto Archive Target',
+      doneTodos: 1,
+      totalTodos: 1,
+    });
+    expect(res.state.planTitle).toBeNull();
+    expect(res.state.todosTotal).toBe(0);
+    expect(res.state.historyEntries).toBe(1);
+
+    const planRaw = await fs.readFile(path.join(tempDir, '.agent', 'plan.md'), 'utf8');
+    const todoRaw = await fs.readFile(path.join(tempDir, '.agent', 'todo.md'), 'utf8');
+    expect(planRaw).toContain('_No active plan._');
+    expect(todoRaw).toContain('_No todo items._');
   });
 });

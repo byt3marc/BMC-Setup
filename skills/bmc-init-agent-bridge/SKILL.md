@@ -8,16 +8,16 @@ description: >-
 
 # BMC - init-agent-bridge
 
-Use this skill when the user wants to prepare a project for multi-agent collaboration (Antigravity + Zed) by creating a clean `.agent/` directory with `plan.md`, `todo.md`, `history.md`, and `notes.md`.
+Use this skill to create the `.agent/` (singular, NOT `.agents/`) folder containing `plan.md`, `todo.md`, `history.md`, and `notes.md`.
 
 ## Steps
 
-1. Determine the target project root directory (use the active workspace root unless the user specified another path).
-2. Run the cross-platform initializer script:
+1. **If `bmc-agent-bridge.init_bridge` MCP tool is available**, call it with `project_path` (and `add_to_gitignore: true` if requested), then go to Step 3.
+2. **Otherwise (e.g. Pi / terminal without MCP)**, run this exact cross-platform command from the target project root (works on Windows PowerShell/cmd and Linux/Fedora bash with zero path placeholders):
    ```bash
-   node ./scripts/run-init.mjs "<project_path>"
+   node -e "const os=require('os'),p=require('path'),cp=require('child_process');process.exit(cp.spawnSync(process.execPath,[p.join(os.homedir(),'mcp-servers','agent-bridge-mcp','dist','index.js'),'init',process.cwd()],{stdio:'inherit'}).status??1)"
    ```
-   - Pass `--gitignore` if the user wants `.agent/` added to `.gitignore`.
-   - Pass `--force` **only** if the user explicitly asks to reset/overwrite existing `.agent/*.md` files.
-3. Verify that `.agent/plan.md`, `.agent/todo.md`, `.agent/history.md`, and `.agent/notes.md` exist inside `<project_path>`.
-4. Report which files were created or skipped, and if `.agent/` is not yet in `.gitignore`, ask the user whether they want it ignored.
+   - To also add `.agent/` to `.gitignore`, include `'--gitignore'` after `process.cwd()`.
+   - To reset existing files, include `'--force'` **only** if the user explicitly asked to overwrite them.
+3. **Verify**: confirm that all 4 files exist before replying: `.agent/plan.md`, `.agent/todo.md`, `.agent/history.md`, and `.agent/notes.md`. Never just edit `.gitignore` without creating `.agent/*.md`.
+4. Report created/skipped files concisely.

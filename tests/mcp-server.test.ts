@@ -18,9 +18,13 @@ describe('MCP Server E2E', () => {
     await fs.rm(tempDir, { recursive: true, force: true });
   });
 
-  it('exposes all 12 tools and supports Antigravity <-> Zed handoff workflow', async () => {
+  it('exposes all 13 tools and supports full Planner -> Implementer -> Complete lifecycle', async () => {
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    const server = createBridgeServer({ agentName: 'antigravity', bridgeDir: '.agent' });
+    const server = createBridgeServer({
+      agentName: 'antigravity',
+      agentRole: 'planner',
+      bridgeDir: '.agent',
+    });
     const client = new Client({ name: 'test-client', version: '1.0.0' });
 
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
@@ -31,6 +35,8 @@ describe('MCP Server E2E', () => {
       expect(names).toEqual([
         'add_note',
         'add_todo',
+        'check_bridge',
+        'complete_plan',
         'get_context',
         'get_history',
         'get_notes',
@@ -39,23 +45,33 @@ describe('MCP Server E2E', () => {
         'remove_todo',
         'resolve_note',
         'set_plan',
-        'update_plan_step',
+        'update_plan_status',
         'update_todo',
       ]);
 
-      await client.callTool({ name: 'init_bridge', arguments: { project_path: tempDir } });
-      await client.callTool({
+      const checkCreateRes = await client.callTool({
+        name: 'check_bridge',
+        arguments: { project_path: tempDir },
+      });
+      const checkCreateText = (checkCreateRes.content as Array<{ type: string; text: string }>)[0].text;
+      expect(checkCreateText).toContain('Created: plan.md, todo.md, history.md, notes.md');
+      const setPlanRes = await client.callTool({
         name: 'set_plan',
         arguments: {
           project_path: tempDir,
-          title: 'Build Login Flow',
-          steps: ['Create auth service', 'Wire Zed UI'],
+          title: 'Fix Login Bug',
+          kind: 'bugfix',
+          root_cause: 'Token validator skipped exp check.',
+          proposal: 'Update `src/auth/service.ts` to validate `exp`.',
+          pitfalls: ['Do not disable signature verification'],
+          tips: ['Use existing test helper in tests/auth.ts'],
+          steps: ['Fix exp check', 'Run auth tests'],
         },
       });
-      await client.callTool({
-        name: 'add_todo',
-        arguments: { project_path: tempDir, items: ['Run vitest'] },
-      });
+      const setPlanText = (setPlanRes.content as Array<{ type: string; text: string }>)[0].text;
+      expect(setPlanText).toContain('Role reminder (planner)');
+      expect(setPlanText).toContain('T1, T2');
+
       await client.callTool({
         name: 'add_note',
         arguments: {
@@ -70,40 +86,55 @@ describe('MCP Server E2E', () => {
         arguments: { project_path: tempDir },
       });
       const ctxText = (ctxRes.content as Array<{ type: string; text: string }>)[0].text;
-      expect(ctxText).toContain('Build Login Flow');
+      expect(ctxText).toContain('Role: PLANNER');
+      expect(ctxText).toContain('Fix Login Bug');
+      expect(ctxText).toContain('Token validator skipped exp check.');
+      expect(ctxText).toContain('Do not disable signature verification');
       expect(ctxText).toContain('Renamed AuthMgr -> AuthService');
 
+      // Zed marks T1 done, leaves T2 open -> complete_plan should reject
       await client.callTool({
-        name: 'update_plan_step',
-        arguments: { project_path: tempDir, step_id: 'P1', done: true, agent: 'zed' },
+        name: 'update_todo',
+        arguments: { project_path: tempDir, id: 'T1', done: true, agent: 'zed' },
       });
-      await client.callTool({
-        name: 'log_history',
+      const blockedComplete = await client.callTool({
+        name: 'complete_plan',
         arguments: {
           project_path: tempDir,
-          title: 'Zed implementation check',
-          details: 'Verified AuthService exports',
-          category: 'verification',
-          agent: 'zed',
+          verification_summary: 'Attempted early completion',
         },
       });
+      expect(blockedComplete.isError).toBe(true);
 
+      // Zed finishes T2 and marks ready_for_verification
       await client.callTool({
-        name: 'set_plan',
+        name: 'update_todo',
+        arguments: { project_path: tempDir, id: 'T2', done: true, agent: 'zed' },
+      });
+      await client.callTool({
+        name: 'update_plan_status',
+        arguments: { project_path: tempDir, status: 'ready_for_verification', agent: 'zed' },
+      });
+
+      // Antigravity verifies and completes plan -> archives to history.md and resets plan.md + todo.md
+      const completedRes = await client.callTool({
+        name: 'complete_plan',
         arguments: {
           project_path: tempDir,
-          title: 'Next Feature',
-          steps: ['Start phase 2'],
+          verification_summary: 'All auth tests passed.',
         },
       });
+      expect(completedRes.isError).not.toBe(true);
 
-      const histRes = await client.callTool({
-        name: 'get_history',
-        arguments: { project_path: tempDir, limit: 5 },
+      const afterCtx = await client.callTool({
+        name: 'get_context',
+        arguments: { project_path: tempDir },
       });
-      const histText = (histRes.content as Array<{ type: string; text: string }>)[0].text;
-      expect(histText).toContain('Build Login Flow');
-      expect(histText).toContain('Zed implementation check');
+      const afterText = (afterCtx.content as Array<{ type: string; text: string }>)[0].text;
+      expect(afterText).toContain('_No active plan._');
+      expect(afterText).toContain('Todos (0 open / 0 total)');
+      expect(afterText).toContain('Fix Login Bug');
+      expect(afterText).toContain('All auth tests passed.');
 
       const badPath = await client.callTool({
         name: 'get_context',
@@ -121,7 +152,7 @@ describe('MCP Server E2E', () => {
     const transport = new StdioClientTransport({
       command: process.execPath,
       args: [distEntry],
-      env: { ...getDefaultEnvironment(), AGENT_NAME: 'test-stdio' },
+      env: { ...getDefaultEnvironment(), AGENT_NAME: 'test-stdio', AGENT_ROLE: 'implementer' },
       stderr: 'pipe',
     });
     const client = new Client({ name: 'stdio-smoke-client', version: '1.0.0' });
@@ -129,13 +160,15 @@ describe('MCP Server E2E', () => {
     await client.connect(transport);
     try {
       const { tools } = await client.listTools();
-      expect(tools).toHaveLength(12);
+      expect(tools).toHaveLength(14);
 
       const res = await client.callTool({
         name: 'get_context',
         arguments: { project_path: tempDir },
       });
       expect(res.isError).not.toBe(true);
+      const text = (res.content as Array<{ type: string; text: string }>)[0].text;
+      expect(text).toContain('Role: IMPLEMENTER');
     } finally {
       await client.close();
     }

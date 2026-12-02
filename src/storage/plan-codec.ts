@@ -1,95 +1,116 @@
 import { normalizeNewlines } from './fs-lock.js';
-import { nextPrefixedId, sanitizeSingleLine } from './text-utils.js';
+import { sanitizeSingleLine } from './text-utils.js';
 
-export type PlanStatus = 'draft' | 'in_progress' | 'completed' | 'blocked';
-
-export interface PlanStep {
-  id: string;
-  text: string;
-  done: boolean;
-  updatedBy?: string;
-}
+export type PlanKind = 'feature' | 'bugfix' | 'refactor' | 'chore';
+export type PlanStatus = 'draft' | 'in_progress' | 'ready_for_verification' | 'completed' | 'blocked';
 
 export interface PlanData {
   title: string;
+  kind: PlanKind;
   status: PlanStatus;
   author: string;
   updatedAt: string;
   summary: string;
-  steps: PlanStep[];
+  rootCause: string;
+  proposal: string;
+  pitfalls: string[];
+  tips: string[];
 }
 
 export const EMPTY_PLAN_MD = '# Plan\n\n_No active plan._\n';
 
-const VALID_STATUSES = new Set<PlanStatus>(['draft', 'in_progress', 'completed', 'blocked']);
+const VALID_KINDS = new Set<PlanKind>(['feature', 'bugfix', 'refactor', 'chore']);
+const VALID_STATUSES = new Set<PlanStatus>([
+  'draft',
+  'in_progress',
+  'ready_for_verification',
+  'completed',
+  'blocked',
+]);
+
+function normalizeKind(raw: string | undefined): PlanKind {
+  const candidate = raw?.trim().toLowerCase() as PlanKind | undefined;
+  return candidate && VALID_KINDS.has(candidate) ? candidate : 'feature';
+}
 
 function normalizeStatus(raw: string | undefined): PlanStatus {
   const candidate = raw?.trim().toLowerCase() as PlanStatus | undefined;
   return candidate && VALID_STATUSES.has(candidate) ? candidate : 'in_progress';
 }
 
+function extractSection(text: string, headingName: string): string {
+  const target = headingName.toLowerCase();
+  const lines = text.split('\n');
+  let capturing = false;
+  const collected: string[] = [];
+
+  for (const line of lines) {
+    const headingMatch = line.match(/^\s*##\s+(.+?)\s*$/);
+    if (headingMatch) {
+      if (capturing) {
+        break;
+      }
+      if (headingMatch[1].toLowerCase() === target) {
+        capturing = true;
+      }
+      continue;
+    }
+
+    if (capturing) {
+      collected.push(line);
+    }
+  }
+
+  return collected.join('\n').trim();
+}
+
+function parseBulletSection(sectionText: string): string[] {
+  if (!sectionText) return [];
+  const items: string[] = [];
+  for (const line of sectionText.split('\n')) {
+    const match = line.match(/^-\s+(.+)$/);
+    if (match) {
+      const cleaned = match[1].trim();
+      if (cleaned) items.push(cleaned);
+    }
+  }
+  return items;
+}
+
 /**
- * Parses `.agent/plan.md` into structured data, returning `null` if no active plan exists.
+ * Parses `.agent/plan.md` (design & context only; todo.md holds executable tasks).
  */
 export function parsePlan(raw: string): PlanData | null {
   const text = normalizeNewlines(raw);
-  const titleMatch = text.match(/^#\s+Plan:\s+(.+)$/m);
+  const titleMatch = text.match(/^\s*#\s+Plan:\s+(.+)$/m);
   if (!titleMatch) {
     return null;
   }
 
   const title = titleMatch[1].trim();
-  const statusMatch = text.match(/^-\s+\*\*Status\*\*:\s*(.+)$/m);
-  const authorMatch = text.match(/^-\s+\*\*Author\*\*:\s*(.+)$/m);
-  const updatedMatch = text.match(/^-\s+\*\*Updated\*\*:\s*(.+)$/m);
+  const kindMatch = text.match(/^\s*-\s+\*\*Kind\*\*:\s*(.+)$/m);
+  const statusMatch = text.match(/^\s*-\s+\*\*Status\*\*:\s*(.+)$/m);
+  const authorMatch = text.match(/^\s*-\s+\*\*Author\*\*:\s*(.+)$/m);
+  const updatedMatch = text.match(/^\s*-\s+\*\*Updated\*\*:\s*(.+)$/m);
 
-  const summaryMatch = text.match(/^##\s+Summary\s*\n([\s\S]*?)(?=^##\s+|\Z)/m);
-  const summary = summaryMatch ? summaryMatch[1].trim() : '';
-
-  const stepsSectionMatch = text.match(/^##\s+Steps\s*\n([\s\S]*)$/m);
-  const stepsBlock = stepsSectionMatch ? stepsSectionMatch[1] : text;
-
-  const steps: PlanStep[] = [];
-  const usedIds = new Set<string>();
-  const pendingUnidentified: Array<{ done: boolean; text: string; updatedBy?: string }> = [];
-
-  for (const line of stepsBlock.split('\n')) {
-    const stepMatch = line.match(/^-\s+\[([ xX])\]\s+(.+)$/);
-    if (!stepMatch) continue;
-
-    const done = stepMatch[1].toLowerCase() === 'x';
-    let body = stepMatch[2].trim();
-    let updatedBy: string | undefined;
-
-    const byMatch = body.match(/\s*\*\(by\s+([^)]+)\)\*\s*$/);
-    if (byMatch) {
-      updatedBy = byMatch[1].trim();
-      body = body.slice(0, byMatch.index).trim();
-    }
-
-    const idMatch = body.match(/^`(P\d+)`\s+(.+)$/i);
-    if (idMatch) {
-      const id = idMatch[1].toUpperCase();
-      usedIds.add(id);
-      steps.push({ id, text: idMatch[2].trim(), done, updatedBy });
-    } else {
-      pendingUnidentified.push({ done, text: body, updatedBy });
-    }
-  }
-
-  for (const item of pendingUnidentified) {
-    const id = nextPrefixedId('P', usedIds);
-    usedIds.add(id);
-    steps.push({ id, text: item.text, done: item.done, updatedBy: item.updatedBy });
-  }
+  const summary = extractSection(text, 'Summary');
+  const rootCause = extractSection(text, 'Root Cause');
+  const proposal = extractSection(text, 'Proposal');
+  const pitfallsRaw =
+    extractSection(text, 'Pitfalls (Do Not)') || extractSection(text, 'Pitfalls');
+  const tipsRaw = extractSection(text, 'Tips');
 
   return {
     title,
+    kind: normalizeKind(kindMatch?.[1]),
     status: normalizeStatus(statusMatch?.[1]),
     author: authorMatch?.[1]?.trim() || 'unknown',
     updatedAt: updatedMatch?.[1]?.trim() || new Date().toISOString(),
     summary,
-    steps,
+    rootCause,
+    proposal,
+    pitfalls: parseBulletSection(pitfallsRaw),
+    tips: parseBulletSection(tipsRaw),
   };
 }
 
@@ -104,6 +125,7 @@ export function formatPlan(plan: PlanData | null): string {
   const lines: string[] = [
     `# Plan: ${sanitizeSingleLine(plan.title)}`,
     '',
+    `- **Kind**: ${plan.kind}`,
     `- **Status**: ${plan.status}`,
     `- **Author**: ${sanitizeSingleLine(plan.author)}`,
     `- **Updated**: ${plan.updatedAt}`,
@@ -114,16 +136,29 @@ export function formatPlan(plan: PlanData | null): string {
     lines.push('## Summary', plan.summary.trim(), '');
   }
 
-  lines.push('## Steps');
-  if (plan.steps.length === 0) {
-    lines.push('_No steps defined._');
-  } else {
-    for (const step of plan.steps) {
-      const mark = step.done ? 'x' : ' ';
-      const bySuffix = step.updatedBy ? ` *(by ${sanitizeSingleLine(step.updatedBy)})*` : '';
-      lines.push(`- [${mark}] \`${step.id}\` ${sanitizeSingleLine(step.text)}${bySuffix}`);
-    }
+  if (plan.rootCause.trim()) {
+    lines.push('## Root Cause', plan.rootCause.trim(), '');
   }
 
-  return `${lines.join('\n')}\n`;
+  if (plan.proposal.trim()) {
+    lines.push('## Proposal', plan.proposal.trim(), '');
+  }
+
+  if (plan.pitfalls.length > 0) {
+    lines.push('## Pitfalls (Do Not)');
+    for (const item of plan.pitfalls) {
+      lines.push(`- ${sanitizeSingleLine(item)}`);
+    }
+    lines.push('');
+  }
+
+  if (plan.tips.length > 0) {
+    lines.push('## Tips');
+    for (const item of plan.tips) {
+      lines.push(`- ${sanitizeSingleLine(item)}`);
+    }
+    lines.push('');
+  }
+
+  return `${lines.join('\n').replace(/\n+$/, '')}\n`;
 }

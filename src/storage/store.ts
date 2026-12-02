@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import type { AgentRole } from '../config.js';
 import { atomicWriteFile, ensureDir, normalizeNewlines, withFileLock } from './fs-lock.js';
 import {
   EMPTY_HISTORY_MD,
@@ -21,6 +22,7 @@ import {
   formatPlan,
   parsePlan,
   type PlanData,
+  type PlanKind,
   type PlanStatus,
 } from './plan-codec.js';
 import { formatCompactTimestamp, sanitizeSingleLine } from './text-utils.js';
@@ -42,7 +44,12 @@ export interface InitBridgeResult {
 
 export interface SetPlanInput {
   title: string;
+  kind: PlanKind;
   summary?: string;
+  rootCause?: string;
+  proposal?: string;
+  pitfalls?: string[];
+  tips?: string[];
   steps: string[];
   status?: PlanStatus;
   archiveTodos?: boolean;
@@ -52,21 +59,67 @@ export interface SetPlanInput {
 
 export interface SetPlanResult {
   plan: PlanData;
+  todosCreated: TodoItem[];
   archivedPrevious: boolean;
   archivedSummary?: string;
 }
 
-export interface UpdatePlanStepInput {
-  stepId?: string;
-  done?: boolean;
-  text?: string;
-  planStatus?: PlanStatus;
-  agent: string;
+export interface CompletePlanResult {
+  archivedTitle: string;
+  doneTodos: number;
+  totalTodos: number;
 }
 
 export interface ResolveNoteResult {
   note: NoteItem;
   action: 'archive' | 'pin' | 'unpin' | 'delete';
+}
+
+export interface CheckBridgeOptions {
+  autoCreate?: boolean;
+  addToGitignore?: boolean;
+  autoArchiveCompleted?: boolean;
+  agent?: string;
+}
+
+export interface CheckBridgeResult {
+  bridgeDir: string;
+  exists: boolean;
+  created: string[];
+  missing: string[];
+  staleLockRemoved: boolean;
+  gitignoreHasBridge: boolean;
+  gitignoreUpdated: boolean;
+  legacyAgentsPlansExists: boolean;
+  crlfFiles: string[];
+  archivedCompletedPlan?: {
+    title: string;
+    doneTodos: number;
+    totalTodos: number;
+  };
+  state: {
+    planTitle: string | null;
+    planKind: PlanKind | null;
+    planStatus: PlanStatus | null;
+    todosOpen: number;
+    todosTotal: number;
+    notesPinned: number;
+    notesActive: number;
+    notesArchived: number;
+    historyEntries: number;
+  };
+  warnings: string[];
+  reportText: string;
+}
+
+function buildArchivedTodosSection(items: TodoItem[]): string[] {
+  if (items.length === 0) return [];
+  const doneTodos = items.filter((t) => t.done).length;
+  const lines = [`- **Todos**: ${doneTodos}/${items.length} done`];
+  for (const item of items) {
+    lines.push(`  - [${item.done ? 'x' : ' '}] \`${item.id}\` ${item.text}`);
+  }
+  return lines;
 }
 
 export class BridgeStore {
@@ -167,7 +220,7 @@ export class BridgeStore {
 
   async getContext(
     projectRoot: string,
-    opts: { historyLimit?: number; includeDoneTodos?: boolean } = {},
+    opts: { historyLimit?: number; includeDoneTodos?: boolean; agentRole?: AgentRole } = {},
   ): Promise<{ initialized: boolean; summaryText: string }> {
     const bridgeDir = this.getBridgeDir(projectRoot);
     const historyLimit = opts.historyLimit ?? 3;
@@ -190,31 +243,53 @@ export class BridgeStore {
 
     const sections: string[] = [`# Agent Bridge Context (${this.bridgeDirName}/)`];
 
+    if (opts.agentRole === 'planner') {
+      sections.push(
+        '> Role: PLANNER — Write design, root_cause (for bugfix), proposal, pitfalls, and tips into .agent/plan.md via set_plan (steps populate .agent/todo.md). After verifying completed work, call complete_plan to archive and reset plan.md + todo.md. Do NOT edit project source code unless the user explicitly asks you to implement.',
+      );
+    } else if (opts.agentRole === 'implementer') {
+      sections.push(
+        '> Role: IMPLEMENTER — Read .agent/plan.md (Proposal, Pitfalls, Tips) and execute .agent/todo.md (`update_todo`). When finished, call update_plan_status(status="ready_for_verification") and log_history.',
+      );
+    }
+
     if (!initialized) {
       sections.push('_Note: bridge directory has not been initialized yet; showing empty state._');
     }
 
-    // Active plan
+    // Active plan (design & context only)
     if (plan) {
-      const doneCount = plan.steps.filter((s) => s.done).length;
       const planLines = [
         `## Active Plan: ${plan.title}`,
-        `- Status: ${plan.status} | Author: ${plan.author} | Progress: ${doneCount}/${plan.steps.length}`,
+        `- Kind: ${plan.kind} | Status: ${plan.status} | Author: ${plan.author}`,
       ];
       if (plan.summary) {
         planLines.push(`- Summary: ${plan.summary}`);
       }
-      for (const step of plan.steps) {
-        const mark = step.done ? 'x' : ' ';
-        const by = step.updatedBy ? ` *(by ${step.updatedBy})*` : '';
-        planLines.push(`- [${mark}] \`${step.id}\` ${step.text}${by}`);
+      if (plan.rootCause) {
+        planLines.push('', '### Root Cause', plan.rootCause);
+      }
+      if (plan.proposal) {
+        planLines.push('', '### Proposal', plan.proposal);
+      }
+      if (plan.pitfalls.length > 0) {
+        planLines.push('', '### Pitfalls (Do Not)');
+        for (const p of plan.pitfalls) {
+          planLines.push(`- ${p}`);
+        }
+      }
+      if (plan.tips.length > 0) {
+        planLines.push('', '### Tips');
+        for (const t of plan.tips) {
+          planLines.push(`- ${t}`);
+        }
       }
       sections.push(planLines.join('\n'));
     } else {
       sections.push('## Active Plan\n_No active plan._');
     }
 
-    // Todos
+    // Todos (single executable checklist)
     const visibleTodos = includeDoneTodos ? todo.items : todo.items.filter((t) => !t.done);
     const openCount = todo.items.filter((t) => !t.done).length;
     const todoLines = [`## Todos (${openCount} open / ${todo.items.length} total)`];
@@ -271,6 +346,12 @@ export class BridgeStore {
   }
 
   async setPlan(projectRoot: string, input: SetPlanInput): Promise<SetPlanResult> {
+    if (input.kind === 'bugfix' && !input.rootCause?.trim()) {
+      throw new Error(
+        'root_cause is required when kind is "bugfix". Explain where the error originated and why it occurs.',
+      );
+    }
+
     const bridgeDir = this.getBridgeDir(projectRoot);
     const archiveTodos = input.archiveTodos ?? true;
     const carryOverOpenTodos = input.carryOverOpenTodos ?? false;
@@ -289,24 +370,19 @@ export class BridgeStore {
         const bodyLines: string[] = [];
 
         if (existingPlan) {
-          const doneSteps = existingPlan.steps.filter((s) => s.done).length;
+          bodyLines.push(`- **Kind**: ${existingPlan.kind}`);
           bodyLines.push(`- **Previous Author**: ${existingPlan.author}`);
           bodyLines.push(`- **Previous Status**: ${existingPlan.status}`);
-          bodyLines.push(`- **Plan Progress**: ${doneSteps}/${existingPlan.steps.length} steps done`);
           if (existingPlan.summary) {
             bodyLines.push(`- **Summary**: ${existingPlan.summary}`);
           }
-          for (const step of existingPlan.steps) {
-            bodyLines.push(`  - [${step.done ? 'x' : ' '}] \`${step.id}\` ${step.text}`);
+          if (existingPlan.rootCause) {
+            bodyLines.push(`- **Root Cause**: ${existingPlan.rootCause}`);
           }
         }
 
         if (archiveTodos && existingTodo.items.length > 0) {
-          const doneTodos = existingTodo.items.filter((t) => t.done).length;
-          bodyLines.push(`- **Archived Todos**: ${doneTodos}/${existingTodo.items.length} done`);
-          for (const item of existingTodo.items) {
-            bodyLines.push(`  - [${item.done ? 'x' : ' '}] \`${item.id}\` ${item.text}`);
-          }
+          bodyLines.push(...buildArchivedTodosSection(existingTodo.items));
         }
 
         const archiveTitle = existingPlan
@@ -328,36 +404,55 @@ export class BridgeStore {
 
         archivedPrevious = true;
         archivedSummary = archiveTitle;
-
-        if (archiveTodos && existingTodo.items.length > 0) {
-          const remaining = carryOverOpenTodos ? existingTodo.items.filter((t) => !t.done) : [];
-          await atomicWriteFile(
-            this.getFilePath(projectRoot, 'todo.md'),
-            formatTodo({ updatedAt: new Date().toISOString(), items: remaining }),
-          );
-        }
       }
 
       const plan: PlanData = {
         title: sanitizeSingleLine(input.title),
+        kind: input.kind,
         status: input.status ?? 'in_progress',
         author: sanitizeSingleLine(input.agent),
         updatedAt: new Date().toISOString(),
         summary: input.summary?.trim() ?? '',
-        steps: input.steps.map((stepText, idx) => ({
-          id: `P${idx + 1}`,
-          text: sanitizeSingleLine(stepText),
-          done: false,
-        })),
+        rootCause: input.rootCause?.trim() ?? '',
+        proposal: input.proposal?.trim() ?? '',
+        pitfalls: (input.pitfalls ?? []).map(sanitizeSingleLine).filter(Boolean),
+        tips: (input.tips ?? []).map(sanitizeSingleLine).filter(Boolean),
       };
 
-      await atomicWriteFile(this.getFilePath(projectRoot, 'plan.md'), formatPlan(plan));
+      const baseItems: TodoItem[] = archiveTodos
+        ? carryOverOpenTodos
+          ? existingTodo.items.filter((t) => !t.done)
+          : []
+        : [...existingTodo.items];
 
-      return { plan, archivedPrevious, archivedSummary };
+      const todosCreated: TodoItem[] = [];
+      for (const rawStep of input.steps) {
+        const text = sanitizeSingleLine(rawStep);
+        if (!text) continue;
+        const item: TodoItem = {
+          id: nextTodoId(baseItems),
+          text,
+          done: false,
+          addedBy: sanitizeSingleLine(input.agent),
+        };
+        baseItems.push(item);
+        todosCreated.push(item);
+      }
+
+      await atomicWriteFile(this.getFilePath(projectRoot, 'plan.md'), formatPlan(plan));
+      await atomicWriteFile(
+        this.getFilePath(projectRoot, 'todo.md'),
+        formatTodo({ updatedAt: new Date().toISOString(), items: baseItems }),
+      );
+
+      return { plan, todosCreated, archivedPrevious, archivedSummary };
     });
   }
 
-  async updatePlanStep(projectRoot: string, input: UpdatePlanStepInput): Promise<PlanData> {
+  async updatePlanStatus(
+    projectRoot: string,
+    input: { status: PlanStatus; agent: string },
+  ): Promise<PlanData> {
     const bridgeDir = this.getBridgeDir(projectRoot);
 
     return withFileLock(bridgeDir, async () => {
@@ -366,29 +461,80 @@ export class BridgeStore {
         throw new Error('No active plan found in plan.md. Create one with set_plan first.');
       }
 
-      if (input.stepId) {
-        const targetId = input.stepId.trim().toUpperCase();
-        const step = plan.steps.find((s) => s.id.toUpperCase() === targetId);
-        if (!step) {
-          const available = plan.steps.map((s) => s.id).join(', ') || 'none';
-          throw new Error(`Plan step "${input.stepId}" not found. Available steps: ${available}`);
-        }
-        if (input.done !== undefined) {
-          step.done = input.done;
-        }
-        if (input.text !== undefined) {
-          step.text = sanitizeSingleLine(input.text);
-        }
-        step.updatedBy = sanitizeSingleLine(input.agent);
-      }
-
-      if (input.planStatus !== undefined) {
-        plan.status = input.planStatus;
-      }
-
+      plan.status = input.status;
       plan.updatedAt = new Date().toISOString();
       await atomicWriteFile(this.getFilePath(projectRoot, 'plan.md'), formatPlan(plan));
       return plan;
+    });
+  }
+
+  async completePlan(
+    projectRoot: string,
+    input: { verificationSummary: string; force?: boolean; agent: string },
+  ): Promise<CompletePlanResult> {
+    const bridgeDir = this.getBridgeDir(projectRoot);
+
+    return withFileLock(bridgeDir, async () => {
+      const [plan, todo, existingHistory] = await Promise.all([
+        this.readPlan(projectRoot),
+        this.readTodo(projectRoot),
+        this.readHistory(projectRoot),
+      ]);
+
+      if (!plan && todo.items.length === 0) {
+        throw new Error('No active plan or todos to complete.');
+      }
+
+      const openTodos = todo.items.filter((t) => !t.done);
+      if (openTodos.length > 0 && !input.force) {
+        const openList = openTodos.map((t) => `${t.id}: ${t.text}`).join(', ');
+        throw new Error(
+          `Cannot complete plan: ${openTodos.length} todo(s) are still open (${openList}). Complete them first or pass force=true to archive anyway.`,
+        );
+      }
+
+      const bodyLines: string[] = [];
+      if (plan) {
+        bodyLines.push(`- **Kind**: ${plan.kind}`);
+        bodyLines.push(`- **Author**: ${plan.author}`);
+        if (plan.summary) {
+          bodyLines.push(`- **Summary**: ${plan.summary}`);
+        }
+        if (plan.rootCause) {
+          bodyLines.push(`- **Root Cause**: ${plan.rootCause}`);
+        }
+      }
+      bodyLines.push(`- **Verified by**: ${sanitizeSingleLine(input.agent)}`);
+      bodyLines.push(`- **Verification**: ${normalizeNewlines(input.verificationSummary).trim()}`);
+      if (todo.items.length > 0) {
+        bodyLines.push(...buildArchivedTodosSection(todo.items));
+      }
+
+      const archivedTitle = plan ? plan.title : `Completed Todos (${todo.items.length} items)`;
+      const entry: HistoryEntry = {
+        timestamp: formatCompactTimestamp(),
+        category: 'plan_completed',
+        title: archivedTitle,
+        agent: input.agent,
+        body: bodyLines.join('\n'),
+      };
+
+      await atomicWriteFile(
+        this.getFilePath(projectRoot, 'history.md'),
+        formatHistory([entry, ...existingHistory]),
+      );
+      await atomicWriteFile(this.getFilePath(projectRoot, 'plan.md'), formatPlan(null));
+      await atomicWriteFile(
+        this.getFilePath(projectRoot, 'todo.md'),
+        formatTodo({ updatedAt: new Date().toISOString(), items: [] }),
+      );
+
+      const doneTodos = todo.items.filter((t) => t.done).length;
+      return {
+        archivedTitle,
+        doneTodos,
+        totalTodos: todo.items.length,
+      };
     });
   }
 
@@ -536,7 +682,6 @@ export class BridgeStore {
         found.resolvedAt = undefined;
         notes.active.push(found);
       }
-      // action === 'delete' leaves it removed from all tiers.
 
       await atomicWriteFile(this.getFilePath(projectRoot, 'notes.md'), formatNotes(notes));
       return { note: found, action };
@@ -557,7 +702,12 @@ export class BridgeStore {
 
   async logHistory(
     projectRoot: string,
-    input: { title: string; details: string; category?: Exclude<HistoryCategory, 'plan_archived'>; agent: string },
+    input: {
+      title: string;
+      details: string;
+      category?: Exclude<HistoryCategory, 'plan_archived' | 'plan_completed'>;
+      agent: string;
+    },
   ): Promise<HistoryEntry> {
     const bridgeDir = this.getBridgeDir(projectRoot);
 
@@ -600,5 +750,266 @@ export class BridgeStore {
       entries: filtered.slice(0, limit),
       total: filtered.length,
     };
+  }
+
+  private async checkAndMaybeUpdateGitignore(
+    projectRoot: string,
+    addToGitignore: boolean,
+  ): Promise<{ hasBridge: boolean; updated: boolean }> {
+    const gitignorePath = path.join(projectRoot, '.gitignore');
+    const rawGitignore = await this.readFileIfExists(gitignorePath);
+    const lines = rawGitignore ? normalizeNewlines(rawGitignore).split('\n') : [];
+    const entryWithSlash = `${this.bridgeDirName}/`;
+    const hasBridge = lines.some((line) => {
+      const trimmed = line.trim();
+      return trimmed === this.bridgeDirName || trimmed === entryWithSlash;
+    });
+
+    if (!hasBridge && addToGitignore) {
+      const base = rawGitignore ? normalizeNewlines(rawGitignore).replace(/\n*$/, '\n') : '';
+      const nextContent = base ? `${base}${entryWithSlash}\n` : `${entryWithSlash}\n`;
+      await atomicWriteFile(gitignorePath, nextContent);
+      return { hasBridge: true, updated: true };
+    }
+
+    return { hasBridge, updated: false };
+  }
+
+  async checkBridge(
+    projectRoot: string,
+    opts: CheckBridgeOptions = {},
+  ): Promise<CheckBridgeResult> {
+    const bridgeDir = this.getBridgeDir(projectRoot);
+    const autoCreate = opts.autoCreate ?? true;
+    const autoArchiveCompleted = opts.autoArchiveCompleted ?? true;
+    const addToGitignore = opts.addToGitignore ?? false;
+    const agent = sanitizeSingleLine(opts.agent ?? 'check');
+
+    let bridgeDirExists = false;
+    try {
+      const stat = await fs.stat(bridgeDir);
+      bridgeDirExists = stat.isDirectory();
+    } catch {
+      bridgeDirExists = false;
+    }
+
+    let staleLockRemoved = false;
+    if (bridgeDirExists && (autoCreate || autoArchiveCompleted || addToGitignore)) {
+      const lockPath = path.join(bridgeDir, '.bridge.lock');
+      try {
+        const lockStat = await fs.stat(lockPath);
+        if (Date.now() - lockStat.mtimeMs > 10000) {
+          await fs.unlink(lockPath).catch(() => {});
+          staleLockRemoved = true;
+        }
+      } catch {
+        // No lock present.
+      }
+    }
+
+    const runCheck = async (): Promise<CheckBridgeResult> => {
+      const templates: Array<[string, string]> = [
+        ['plan.md', EMPTY_PLAN_MD],
+        ['todo.md', EMPTY_TODO_MD],
+        ['history.md', EMPTY_HISTORY_MD],
+        ['notes.md', EMPTY_NOTES_MD],
+      ];
+
+      const created: string[] = [];
+      const missing: string[] = [];
+      const crlfFiles: string[] = [];
+      const rawContents = new Map<string, string>();
+
+      if (autoCreate) {
+        await ensureDir(bridgeDir);
+      }
+
+      for (const [name, template] of templates) {
+        const target = path.join(bridgeDir, name);
+        const existing = await this.readFileIfExists(target);
+        if (existing === null) {
+          if (autoCreate) {
+            await atomicWriteFile(target, template);
+            created.push(name);
+            rawContents.set(name, template);
+          } else {
+            missing.push(name);
+          }
+        } else {
+          if (existing.includes('\r')) {
+            crlfFiles.push(name);
+          }
+          rawContents.set(name, existing);
+        }
+      }
+
+      let plan = rawContents.has('plan.md') ? parsePlan(rawContents.get('plan.md')!) : null;
+      let todo = rawContents.has('todo.md')
+        ? parseTodo(rawContents.get('todo.md')!)
+        : { updatedAt: new Date().toISOString(), items: [] };
+      const notes = rawContents.has('notes.md')
+        ? parseNotes(rawContents.get('notes.md')!)
+        : { pinned: [], active: [], archived: [] };
+      let history = rawContents.has('history.md')
+        ? parseHistory(rawContents.get('history.md')!)
+        : [];
+
+      const warnings: string[] = [];
+      let archivedCompletedPlan: CheckBridgeResult['archivedCompletedPlan'];
+
+      if (plan !== null && plan.status === 'completed') {
+        if (autoArchiveCompleted) {
+          const doneTodos = todo.items.filter((t) => t.done).length;
+          const totalTodos = todo.items.length;
+          const bodyLines: string[] = [
+            `- **Kind**: ${plan.kind}`,
+            `- **Author**: ${plan.author}`,
+          ];
+          if (plan.summary) bodyLines.push(`- **Summary**: ${plan.summary}`);
+          if (plan.rootCause) bodyLines.push(`- **Root Cause**: ${plan.rootCause}`);
+          bodyLines.push(`- **Verified by**: ${agent}`);
+          bodyLines.push(`- **Verification**: Auto-archived completed plan during bridge check.`);
+          if (todo.items.length > 0) {
+            bodyLines.push(...buildArchivedTodosSection(todo.items));
+          }
+
+          const entry: HistoryEntry = {
+            timestamp: formatCompactTimestamp(),
+            category: 'plan_completed',
+            title: plan.title,
+            agent,
+            body: bodyLines.join('\n'),
+          };
+
+          const updatedHistory = [entry, ...history];
+          await atomicWriteFile(
+            this.getFilePath(projectRoot, 'history.md'),
+            formatHistory(updatedHistory),
+          );
+          await atomicWriteFile(this.getFilePath(projectRoot, 'plan.md'), formatPlan(null));
+          await atomicWriteFile(
+            this.getFilePath(projectRoot, 'todo.md'),
+            formatTodo({ updatedAt: new Date().toISOString(), items: [] }),
+          );
+
+          archivedCompletedPlan = { title: plan.title, doneTodos, totalTodos };
+          if (doneTodos < totalTodos) {
+            warnings.push(
+              `Archived completed plan "${plan.title}" with ${totalTodos - doneTodos} unchecked todo(s).`,
+            );
+          }
+
+          plan = null;
+          todo = { updatedAt: new Date().toISOString(), items: [] };
+          history = updatedHistory;
+        } else {
+          warnings.push(
+            `Active plan "${plan.title}" is marked completed — run check without --readonly (or complete_plan) to archive and clean.`,
+          );
+        }
+      }
+
+      const gitignore = await this.checkAndMaybeUpdateGitignore(projectRoot, addToGitignore);
+      if (!gitignore.hasBridge) {
+        warnings.push(
+          `${this.bridgeDirName}/ is not listed in .gitignore (pass --gitignore to add it).`,
+        );
+      }
+
+      let legacyAgentsPlansExists = false;
+      try {
+        const legacyStat = await fs.stat(path.join(projectRoot, '.agents', 'plans'));
+        legacyAgentsPlansExists = legacyStat.isDirectory();
+      } catch {
+        legacyAgentsPlansExists = false;
+      }
+      if (legacyAgentsPlansExists) {
+        warnings.push(
+          `Legacy .agents/plans/ directory detected; active bridge uses ${this.bridgeDirName}/.`,
+        );
+      }
+
+      if (crlfFiles.length > 0) {
+        warnings.push(`CRLF line endings detected in: ${crlfFiles.join(', ')}.`);
+      }
+      if (missing.length > 0) {
+        warnings.push(`Missing bridge files: ${missing.join(', ')}.`);
+      }
+
+      let existsNow = bridgeDirExists || autoCreate;
+      if (!existsNow) {
+        try {
+          existsNow = (await fs.stat(bridgeDir)).isDirectory();
+        } catch {
+          existsNow = false;
+        }
+      }
+
+      const todosOpen = todo.items.filter((t) => !t.done).length;
+      const state = {
+        planTitle: plan?.title ?? null,
+        planKind: plan?.kind ?? null,
+        planStatus: plan?.status ?? null,
+        todosOpen,
+        todosTotal: todo.items.length,
+        notesPinned: notes.pinned.length,
+        notesActive: notes.active.length,
+        notesArchived: notes.archived.length,
+        historyEntries: history.length,
+      };
+
+      const statusBadge = warnings.length === 0 ? 'OK' : `WARNINGS (${warnings.length})`;
+      const lines: string[] = [
+        `Agent Bridge Check [${statusBadge}]: ${bridgeDir}`,
+        `- Directory exists: ${existsNow ? 'yes' : 'no'}`,
+        `- Created: ${created.length ? created.join(', ') : 'none'}`,
+        `- Missing: ${missing.length ? missing.join(', ') : 'none'}`,
+      ];
+
+      if (staleLockRemoved) {
+        lines.push('- Stale lock removed: yes');
+      }
+      if (archivedCompletedPlan) {
+        lines.push(
+          `- Auto-archived completed plan: "${archivedCompletedPlan.title}" (${archivedCompletedPlan.doneTodos}/${archivedCompletedPlan.totalTodos} todos done) -> history.md (plan.md & todo.md reset)`,
+        );
+      }
+
+      lines.push(
+        `- Plan: ${state.planTitle ? `${state.planTitle} (${state.planKind}, ${state.planStatus})` : 'none'}`,
+        `- Todos: ${state.todosOpen} open / ${state.todosTotal} total`,
+        `- Notes: ${state.notesPinned} pinned, ${state.notesActive} active, ${state.notesArchived} archived`,
+        `- History: ${state.historyEntries} entries`,
+        `- .gitignore: ${gitignore.hasBridge ? (gitignore.updated ? 'updated' : 'ok') : 'missing'}`,
+      );
+
+      if (warnings.length > 0) {
+        lines.push('- Warnings:');
+        for (const w of warnings) {
+          lines.push(`  - ${w}`);
+        }
+      }
+
+      return {
+        bridgeDir,
+        exists: existsNow,
+        created,
+        missing,
+        staleLockRemoved,
+        gitignoreHasBridge: gitignore.hasBridge,
+        gitignoreUpdated: gitignore.updated,
+        legacyAgentsPlansExists,
+        crlfFiles,
+        archivedCompletedPlan,
+        state,
+        warnings,
+        reportText: lines.join('\n'),
+      };
+    };
+
+    if (bridgeDirExists || autoCreate) {
+      return withFileLock(bridgeDir, runCheck);
+    }
+    return runCheck();
   }
 }

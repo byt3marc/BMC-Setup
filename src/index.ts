@@ -1,11 +1,18 @@
 #!/usr/bin/env node
 import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
+import { runCheckCli } from './cli-check.js';
 import { runInitCli } from './cli-init.js';
 import { createBridgeServer } from './server.js';
 
 async function main(): Promise<void> {
   if (process.argv[2] === 'init') {
     const code = await runInitCli(process.argv.slice(3));
+    process.exitCode = code;
+    return;
+  }
+
+  if (process.argv[2] === 'check') {
+    const code = await runCheckCli(process.argv.slice(3));
     process.exitCode = code;
     return;
   }

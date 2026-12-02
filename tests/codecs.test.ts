@@ -12,38 +12,90 @@ describe('Markdown codecs', () => {
     expect(parseHistory(EMPTY_HISTORY_MD)).toEqual([]);
   });
 
-  it('round-trips plan.md and assigns IDs to manually added steps', () => {
-    const manualPlan = [
-      '# Plan: Auth Refactor\r',
+  it('round-trips plan.md with kind, rootCause, proposal, pitfalls, and tips', () => {
+    const planText = [
+      '# Plan: Fix Token Expiry Bug\r',
       '\r',
+      '- **Kind**: bugfix\r',
       '- **Status**: in_progress\r',
       '- **Author**: antigravity\r',
       '- **Updated**: 2026-12-01T10:00:00.000Z\r',
       '\r',
       '## Summary\r',
-      'Split JWT verification into middleware.\r',
+      'Validate exp claim in JWT middleware.\r',
       '\r',
-      '## Steps\r',
-      '- [x] `P1` Add verifyToken helper *(by antigravity)*\r',
-      '- [ ] Hand-edited step without ID\r',
+      '## Root Cause\r',
+      'verifyToken() in src/auth/jwt.ts ignored exp when clockTolerance was unset.\r',
+      '\r',
+      '## Proposal\r',
+      'Update `src/auth/jwt.ts`:\r',
+      '```ts\r',
+      'export function verifyToken(token: string) { return true; }\r',
+      '```\r',
+      '\r',
+      '## Pitfalls (Do Not)\r',
+      '- Do not disable signature checks\r',
+      '- Do not hardcode secret in tests\r',
+      '\r',
+      '## Tips\r',
+      '- Reuse existing ClockProvider in src/time.ts\r',
     ].join('\n');
 
-    const parsed = parsePlan(manualPlan);
+    const parsed = parsePlan(planText);
     expect(parsed).not.toBeNull();
-    expect(parsed?.title).toBe('Auth Refactor');
-    expect(parsed?.steps).toHaveLength(2);
-    expect(parsed?.steps[0]).toEqual({
-      id: 'P1',
-      text: 'Add verifyToken helper',
-      done: true,
-      updatedBy: 'antigravity',
+    expect(parsed).toMatchObject({
+      title: 'Fix Token Expiry Bug',
+      kind: 'bugfix',
+      status: 'in_progress',
+      author: 'antigravity',
+      summary: 'Validate exp claim in JWT middleware.',
+      rootCause: 'verifyToken() in src/auth/jwt.ts ignored exp when clockTolerance was unset.',
+      pitfalls: ['Do not disable signature checks', 'Do not hardcode secret in tests'],
+      tips: ['Reuse existing ClockProvider in src/time.ts'],
     });
-    expect(parsed?.steps[1].id).toBe('P2');
-    expect(parsed?.steps[1].text).toBe('Hand-edited step without ID');
+    expect(parsed?.proposal).toContain('Update `src/auth/jwt.ts`');
 
     const formatted = formatPlan(parsed);
     expect(formatted).not.toContain('\r');
-    expect(parsePlan(formatted)?.steps).toEqual(parsed?.steps);
+    expect(formatted).not.toContain('## Steps');
+    expect(parsePlan(formatted)).toEqual(parsed);
+  });
+
+  it('parses legacy plan.md files lacking kind/rootCause/pitfalls/tips', () => {
+    const legacyPlan = [
+      '# Plan: Legacy Plan',
+      '',
+      '- **Status**: draft',
+      '- **Author**: antigravity',
+      '- **Updated**: 2026-12-01T10:00:00.000Z',
+      '',
+      '## Summary',
+      'Old format plan.',
+    ].join('\n');
+
+    const parsed = parsePlan(legacyPlan);
+    expect(parsed).toMatchObject({
+      title: 'Legacy Plan',
+      kind: 'feature',
+      status: 'draft',
+      rootCause: '',
+      pitfalls: [],
+      tips: [],
+    });
+  });
+
+  it('parses plan.md with leading whitespace before heading', () => {
+    const indentedPlan = [
+      '  # Plan: Indented Plan',
+      '',
+      '  - **Status**: completed',
+      '  - **Author**: antigravity',
+    ].join('\n');
+
+    const parsed = parsePlan(indentedPlan);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.title).toBe('Indented Plan');
+    expect(parsed?.status).toBe('completed');
   });
 
   it('round-trips todo.md with CRLF tolerance and manual items', () => {
