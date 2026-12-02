@@ -1,0 +1,33 @@
+{
+  "name": "bmc-agent-bridge-mcp",
+  "version": "0.1.0",
+  "description": "BMC Setup — Cross-platform MCP server (BMC - agent-bridge-mcp) and skill (BMC - init-agent-bridge) for sharing plan, todo, history, and handoff notes between Antigravity and Zed",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "agent-bridge-mcp": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "skills",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.4.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "^2.4.0",
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}
